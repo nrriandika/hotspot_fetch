@@ -1,7 +1,8 @@
 # NASA FIRMS Hotspot Fetcher
 
 Ambil data titik panas (active fire / thermal anomaly) dari **NASA FIRMS**
-untuk window **rolling 24 jam**, lalu simpan sebagai CSV dengan skema seragam.
+untuk window **rolling 24 jam**, lalu simpan sebagai CSV dengan skema seragam,
+sudah dilengkapi nama **provinsi** dan **kabupaten/kota**.
 
 Tidak butuh API key — FIRMS menyediakan file near real-time secara terbuka.
 
@@ -12,6 +13,36 @@ Tidak butuh API key — FIRMS menyediakan file near real-time secara terbuka.
 | `modis` | Terra + Aqua | MODIS Collection 6.1 | ~1 km |
 | `snpp` | Suomi-NPP | VIIRS Collection 2 | ~375 m |
 | `noaa20` | NOAA-20 (JPSS-1) | VIIRS Collection 2 | ~375 m |
+
+### Batas wilayah
+
+Nama provinsi dan kabupaten/kota **tidak** berasal dari FIRMS — FIRMS hanya
+memberi koordinat. Keduanya dihasilkan lewat *spatial join* ke polygon batas
+kabupaten/kota:
+
+Script ini butuh **satu file GeoJSON batas kabupaten/kota** di
+`./boundaries/kab_kota_indo.geojson` (EPSG:4326). Default-nya mengikuti
+penamaan atribut **Badan Informasi Geospasial (BIG) / Ina-Geoportal**:
+
+| Atribut | Isi | Kolom output |
+|---|---|---|
+| `WADMPR` | nama provinsi | `province` |
+| `WADMKK` | nama kabupaten/kota | `regency` |
+
+File itu **tidak ikut di repo** (masuk `.gitignore`) — sediakan sendiri, lalu
+taruh di `boundaries/`. Path dan nama atributnya bisa diganti:
+
+```bash
+python fetch_hotspot.py --boundaries /data/batas_2025.geojson \
+                        --province-field WADMPR --regency-field WADMKK
+```
+
+Kedua nama diambil dari **feature yang sama**, bukan dari dua layer terpisah.
+Ini penting: versi sebelumnya mengambil kabupaten dari geoBoundaries ADM2 dan
+provinsi dari layer ADM1, dan karena kedua level itu berasal dari proyek yang
+berbeda, batasnya tidak sinkron — Kepulauan Seribu sempat terbaca masuk
+**Banten**. Dengan satu feature, `province` dan `regency` tidak mungkin
+saling bertentangan.
 
 ## Instalasi
 
@@ -33,6 +64,15 @@ python fetch_hotspot.py --region Australia_NewZealand --bbox 112 154 -44 -10
 
 # sebagian produk saja
 python fetch_hotspot.py --products snpp noaa20
+
+# lewati spatial join (kolom provinsi/kabupaten dikosongkan)
+python fetch_hotspot.py --no-admin
+
+# file batas wilayah di lokasi lain (bisa dibagi antar server)
+python fetch_hotspot.py --boundaries /data/boundaries/kab_kota_indo.geojson
+
+# hanya titik yang benar-benar di dalam polygon, tanpa snap pesisir
+python fetch_hotspot.py --snap-km 0
 ```
 
 Folder output bisa juga diatur lewat environment variable:
@@ -40,6 +80,7 @@ Folder output bisa juga diatur lewat environment variable:
 ```bash
 export HOTSPOT_OUTDIR=/path/ke/data
 export HOTSPOT_REGION=SouthEast_Asia
+export HOTSPOT_BOUNDARIES=/path/ke/kab_kota_indo.geojson
 ```
 
 Region slug lain bisa dilihat di
@@ -58,6 +99,8 @@ Skema kolom:
 | Kolom | Keterangan |
 |---|---|
 | `latitude`, `longitude` | WGS84 (EPSG:4326) |
+| `province` | nama provinsi, hasil spatial join (kosong bila di luar Indonesia) |
+| `regency` | nama kabupaten/kota, hasil spatial join |
 | `acq_date`, `acq_time_utc` | tanggal & jam akuisisi, **UTC** |
 | `acq_datetime_utc` | gabungan keduanya, ISO 8601 |
 | `satellite` | Terra / Aqua / Suomi-NPP / NOAA-20 |
@@ -92,13 +135,48 @@ tanggal UTC masih menunjuk hari sebelumnya.
 pemrosesan NASA (umumnya ~3 jam setelah overpass, kadang lebih). Jangan
 menyamakan `acq_date` dengan `fetched_at_utc`.
 
-**File tidak memuat batas administrasi.** FIRMS hanya memberi koordinat.
-Untuk mendapatkan provinsi/kabupaten, lakukan spatial join ke layer batas
-wilayah (misalnya di PostGIS dengan `ST_Intersects`).
+**`province`/`regency` kosong bukan berarti data rusak.** Bbox default
+Indonesia berbentuk kotak, jadi ikut menangkap Malaysia, Timor-Leste, Papua
+New Guinea dan Singapura. Titik di sana memang tidak punya kabupaten
+Indonesia. Pada satu run uji, 249 dari 19.580 baris kosong dan mayoritasnya
+benar-benar di luar Indonesia. Filter `regency.notna()` kalau hanya butuh
+wilayah Indonesia.
+
+**Nama wilayah mengikuti konvensi file batasmu, bukan ejaan BPS.** Pada file
+BIG, DKI Jakarta terbaca `Kota Adm. Jakarta Pusat`, Kepulauan Seribu jadi
+`Adm. Kep. Seribu`, dan Palangka Raya jadi `Kota Palangkaraya` (satu kata).
+Kalau kamu join hasil CSV ini ke tabel master lain, samakan ejaannya dulu —
+jangan asumsikan cocok apa adanya.
+
+**`--snap-km` bisa salah-label di dekat perbatasan.** Titik yang tidak jatuh
+di dalam polygon mana pun akan ditarik ke kabupaten terdekat dalam radius ini
+(default 2 km) — dimaksudkan untuk piksel pesisir yang pusatnya jatuh sedikit
+ke laut. Mekanismenya tidak bisa membedakan "sedikit ke laut" dari "sedikit
+menyeberang batas negara", jadi kebakaran <2 km di sisi Sarawak bisa terlabeli
+kabupaten Kalimantan. Radius 2 km masih di dalam ketidakpastian geolokasi
+FIRMS, tapi pakai `--snap-km 0` kalau kamu butuh containment murni.
+
+**Feature dengan `WADMKK` kosong dibuang.** Pada file BIG ada 27 feature
+seperti itu — pulau-pulau kecil yang kabupatennya tidak terisi, total hanya
+~10 km². Kalau ikut dipakai, hasilnya baris yang punya provinsi tapi tanpa
+kabupaten. Titik di sana jatuh ke kabupaten terdekat lewat `--snap-km`.
+Sisanya **515 kabupaten/kota di 38 provinsi** (angka resmi BPS 514 — file BIG
+punya satu unit lebih; tidak berpengaruh ke ketepatan join karena tiap titik
+mengambil nama dari polygon yang memuatnya).
+
+**Kalau `--boundaries` tidak ditemukan, script tidak berhenti.** Kolom
+provinsi/kabupaten dikosongkan, data titik panas tetap ditulis, dan exit code
+jadi `2` supaya scheduler bisa mendeteksinya. Skema CSV tidak pernah berubah
+antar run.
 
 ## Lisensi & atribusi
 
-Data milik NASA FIRMS, tersedia bebas. Cantumkan atribusi bila
+Data titik panas milik NASA FIRMS, tersedia bebas. Cantumkan atribusi bila
 dipublikasikan ulang: *"We acknowledge the use of data and imagery from
 NASA FIRMS, part of NASA's Earth Science Data and Information System
 (ESDIS)."*
+
+Batas wilayah **kamu sediakan sendiri** di `boundaries/` dan tidak
+didistribusikan lewat repo ini — cek sendiri lisensi serta ketentuan
+redistribusi sumber yang kamu pakai (untuk data BIG/Ina-Geoportal, ikuti
+ketentuan Badan Informasi Geospasial).

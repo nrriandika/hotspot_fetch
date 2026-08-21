@@ -27,6 +27,8 @@ import sys
 import pandas as pd
 import requests
 
+import admin_join
+
 # --------------------------------------------------------------------------
 # Constants
 # --------------------------------------------------------------------------
@@ -58,7 +60,8 @@ SATELLITE_MAP = {
 # The brightness column is named differently per instrument.
 BRIGHTNESS_FIELD = {"MODIS": "brightness", "VIIRS": "bright_ti4"}
 
-OUTPUT_COLUMNS = [
+# Columns produced straight from the FIRMS feed, before the admin join.
+BASE_COLUMNS = [
     "latitude",
     "longitude",
     "acq_date",
@@ -77,6 +80,15 @@ OUTPUT_COLUMNS = [
     "product",
     "fetched_at_utc",
 ]
+
+# province/regency sit next to the coordinates they were derived from. They
+# are always present, even with --no-admin, so the CSV schema never varies
+# between runs.
+ADMIN_COLUMNS = ["province", "regency"]
+_insert_at = BASE_COLUMNS.index("longitude") + 1
+OUTPUT_COLUMNS = (
+    BASE_COLUMNS[:_insert_at] + ADMIN_COLUMNS + BASE_COLUMNS[_insert_at:]
+)
 
 # Default area of interest: Indonesia.
 DEFAULT_BBOX = (95.0, 141.0, -11.0, 6.0)  # lon_min, lon_max, lat_min, lat_max
@@ -179,7 +191,7 @@ def fetch_product(product, region, bbox, fetched_at, timeout=60, verify_ssl=True
     log.info("[%s] %d rows in bbox (of %d in region)", product, len(df), len(raw))
 
     if df.empty:
-        return pd.DataFrame(columns=OUTPUT_COLUMNS)
+        return pd.DataFrame(columns=BASE_COLUMNS)
 
     brightness_col = BRIGHTNESS_FIELD[instrument]
     confidence_raw = df.get("confidence")
@@ -215,7 +227,7 @@ def fetch_product(product, region, bbox, fetched_at, timeout=60, verify_ssl=True
             "fetched_at_utc": fetched_at.strftime("%Y-%m-%d %H:%M:%S"),
         }
     )
-    return out[OUTPUT_COLUMNS]
+    return out[BASE_COLUMNS]
 
 
 # --------------------------------------------------------------------------
@@ -256,6 +268,36 @@ def parse_args(argv=None):
         "--no-history",
         action="store_true",
         help="skip writing the dated history copy",
+    )
+    parser.add_argument(
+        "--boundaries",
+        default=os.environ.get("HOTSPOT_BOUNDARIES", admin_join.DEFAULT_BOUNDARIES),
+        help="kabupaten/kota boundary GeoJSON in EPSG:4326 (default: "
+        "./boundaries/kab_kota_indo.geojson next to this script, or "
+        "$HOTSPOT_BOUNDARIES)",
+    )
+    parser.add_argument(
+        "--province-field",
+        default=admin_join.DEFAULT_PROVINCE_FIELD,
+        help="province attribute in the boundary file (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--regency-field",
+        default=admin_join.DEFAULT_REGENCY_FIELD,
+        help="regency attribute in the boundary file (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--no-admin",
+        action="store_true",
+        help="skip the province/regency spatial join (columns stay empty)",
+    )
+    parser.add_argument(
+        "--snap-km",
+        type=float,
+        default=2.0,
+        help="snap a point that falls outside every regency to the nearest one "
+        "within this distance, for pixels centred just offshore (default: 2; "
+        "0 disables)",
     )
     parser.add_argument(
         "--insecure",
@@ -324,8 +366,31 @@ def main(argv=None):
         log.error("no data fetched from any product")
         return 1
 
-    merged = pd.concat(frames, ignore_index=True)[OUTPUT_COLUMNS]
+    merged = pd.concat(frames, ignore_index=True)[BASE_COLUMNS]
     merged = merged.sort_values("acq_datetime_utc", ascending=False, na_position="last")
+
+    # One join over the merged frame, not per product — the spatial index is
+    # the expensive part to build and the points are interchangeable.
+    if args.no_admin:
+        log.info("[admin] skipped (--no-admin)")
+        for column in ADMIN_COLUMNS:
+            merged[column] = None
+    else:
+        try:
+            index = admin_join.AdminIndex(
+                os.path.abspath(args.boundaries),
+                snap_km=args.snap_km,
+                province_field=args.province_field,
+                regency_field=args.regency_field,
+            )
+            merged = index.annotate(merged)
+        except Exception as exc:  # noqa: BLE001 - hotspots still beat no output
+            log.error("[admin] join FAILED, leaving columns empty — %s", exc)
+            failures.append("admin_join")
+            for column in ADMIN_COLUMNS:
+                merged[column] = None
+
+    merged = merged[OUTPUT_COLUMNS]
 
     merged_path = os.path.join(outdir, "hotspot_data.csv")
     merged.to_csv(merged_path, index=False, date_format="%Y-%m-%d %H:%M:%S")
@@ -343,8 +408,15 @@ def main(argv=None):
         subset = merged[merged["product"] == product]
         by_conf = subset["confidence_level"].value_counts().to_dict()
         log.info("  %-8s %5d rows  %s", product, len(subset), by_conf or "-")
+
+    by_province = merged["province"].value_counts()
+    if not by_province.empty:
+        log.info("  top provinces:")
+        for province, count in by_province.head(10).items():
+            log.info("    %-28s %5d", province, count)
+
     if failures:
-        log.warning("failed products: %s", ", ".join(failures))
+        log.warning("failed steps: %s", ", ".join(failures))
     log.info("=" * 60)
 
     return 2 if failures else 0
