@@ -75,6 +75,22 @@ python fetch_hotspot.py --boundaries /data/boundaries/kab_kota_indo.geojson
 python fetch_hotspot.py --snap-km 0
 ```
 
+### Coba-coba dulu
+
+[`fetch_hotspot_test.py`](fetch_hotspot_test.py) menjalankan logika yang sama
+tapi menulis ke `./test_run/` (sudah masuk `.gitignore`), jadi folder output
+sungguhan tidak tersentuh:
+
+```bash
+python fetch_hotspot_test.py                    # semua produk
+python fetch_hotspot_test.py --products modis   # semua flag tetap berlaku
+```
+
+File ini **meng-import** `fetch_hotspot`, bukan menyalinnya — copy penuh akan
+menyimpang dari aslinya dan tes yang menguji logika kadaluarsa lebih buruk
+daripada tidak ada tes. Yang berbeda cuma path default-nya. File batas wilayah
+tetap dipakai bersama, tidak diduplikasi.
+
 Folder output bisa juga diatur lewat environment variable:
 
 ```bash
